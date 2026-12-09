@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {Alert,ActivityIndicator,ScrollView,Text,TextInput,TouchableOpacity,View,StyleSheet,SafeAreaView} from 'react-native';
 import {StatusBar} from 'expo-status-bar';
-const API=(process.env.EXPO_PUBLIC_API_URL||'http://localhost:3000').replace(/\/$/,'');
+const API=('https://agro1-8fjz.onrender.com').replace(/\/$/,'');
 const modules=[
  ['home','Início'],['cycles','Ciclos'],['expenses','Gastos'],['revenues','Receitas'],
  ['production','Produção'],['notes','Anotações'],['reports','Relatórios'],['profile','Perfil']
