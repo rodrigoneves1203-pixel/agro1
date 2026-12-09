@@ -10,6 +10,7 @@ const tables = {
             crop: 'tipo',
             start_date: 'data_inicio'
         },
+        required: ['name', 'crop', 'start_date'],
         owner: 'id_usuario'
     },
 
@@ -23,6 +24,7 @@ const tables = {
             date: 'data_inicio',
             notes: 'descricao_gasto'
         },
+        required: ['cycle_id', 'description', 'amount', 'date'],
         owner: 'ciclo'
     },
 
@@ -37,6 +39,7 @@ const tables = {
             quantity: 'quantidade',
             notes: 'descricao_venda'
         },
+        required: ['cycle_id', 'description', 'amount', 'date', 'quantity'],
         owner: 'ciclo'
     },
 
@@ -47,9 +50,15 @@ const tables = {
             title: 'titulo',
             content: 'texto'
         },
+        required: ['title', 'content'],
         owner: 'id_usuario'
     }
 };
+
+function getUserId(req) {
+    const id = Number(req.user?.id ?? req.user?.id_usuario);
+    return Number.isInteger(id) && id > 0 ? id : null;
+}
 
 function getTable(req, res) {
     const def = tables[req.params.table];
@@ -64,25 +73,124 @@ function getTable(req, res) {
     return def;
 }
 
-// LISTAR
+function validarData(value) {
+    if (typeof value !== 'string') return false;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+    }
+
+    const date = new Date(`${value}T00:00:00.000Z`);
+
+    return !Number.isNaN(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value;
+}
+
+function validarCampos(body, def, parcial = false) {
+    if (!parcial) {
+        for (const campo of def.required) {
+            if (
+                body[campo] === undefined ||
+                body[campo] === null ||
+                String(body[campo]).trim() === ''
+            ) {
+                return `O campo ${campo} é obrigatório.`;
+            }
+        }
+    }
+
+    if (
+        body.date !== undefined &&
+        !validarData(body.date)
+    ) {
+        return 'Informe uma data válida no formato AAAA-MM-DD.';
+    }
+
+    if (
+        body.start_date !== undefined &&
+        !validarData(body.start_date)
+    ) {
+        return 'Informe uma data válida no formato AAAA-MM-DD.';
+    }
+
+    if (body.amount !== undefined) {
+        const amount = Number(body.amount);
+
+        if (!Number.isFinite(amount) || amount < 0) {
+            return 'Informe um valor numérico válido.';
+        }
+    }
+
+    if (
+        body.cycle_id !== undefined &&
+        (!Number.isInteger(Number(body.cycle_id)) ||
+            Number(body.cycle_id) <= 0)
+    ) {
+        return 'Selecione um ciclo válido.';
+    }
+
+    return null;
+}
+
+function formatarRegistro(def, row) {
+    const registro = {
+        id: row[def.id]
+    };
+
+    for (const [front, database] of Object.entries(def.fields)) {
+        let value = row[database];
+
+        if (
+            (front === 'date' || front === 'start_date') &&
+            value instanceof Date
+        ) {
+            value = value.toISOString().slice(0, 10);
+        }
+
+        registro[front] = value;
+    }
+
+    return registro;
+}
+
+async function verificarCiclo(cycleId, userId) {
+    const result = await pool.query(
+        `SELECT id_ciclo
+         FROM ciclo
+         WHERE id_ciclo = $1
+         AND id_usuario = $2`,
+        [cycleId, userId]
+    );
+
+    return result.rowCount > 0;
+}
+
+// LISTAR REGISTROS
 exports.list = async (req, res) => {
     try {
         const def = getTable(req, res);
         if (!def) return;
 
+        const userId = getUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                message: 'Usuário não identificado. Faça login novamente.'
+            });
+        }
+
         let query;
-        let values = [req.user.id];
 
         if (def.owner === 'id_usuario') {
             query = `
-                SELECT *, ${def.id} AS id
+                SELECT *
                 FROM ${def.table}
                 WHERE id_usuario = $1
                 ORDER BY ${def.id} DESC
             `;
-        } else if (def.owner === 'ciclo') {
+        } else {
             query = `
-                SELECT t.*, t.${def.id} AS id
+                SELECT t.*
                 FROM ${def.table} t
                 INNER JOIN ciclo c ON c.id_ciclo = t.id_ciclo
                 WHERE c.id_usuario = $1
@@ -90,103 +198,131 @@ exports.list = async (req, res) => {
             `;
         }
 
-        const result = await pool.query(query, values);
-        return res.json(result.rows);
+        const result = await pool.query(query, [userId]);
+
+        return res.json(
+            result.rows.map(row => formatarRegistro(def, row))
+        );
 
     } catch (error) {
         console.error('Erro ao listar:', error);
+
         return res.status(500).json({
             message: 'Erro ao buscar registros.'
         });
     }
 };
 
-// CADASTRAR
+// CADASTRAR REGISTRO
 exports.create = async (req, res) => {
     try {
         const def = getTable(req, res);
         if (!def) return;
 
+        const userId = getUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                message: 'Usuário não identificado. Faça login novamente.'
+            });
+        }
+
         const body = req.body || {};
-        const columns = [];
-        const values = [];
 
-        for (const [front, database] of Object.entries(def.fields)) {
-            if (body[front] !== undefined) {
-                columns.push(database);
-                values.push(body[front]);
-            }
-        }
+        const erroValidacao = validarCampos(body, def);
 
-        if (def.table === 'gastos' && !columns.includes('descricao_gasto')) {
-            columns.push('descricao_gasto');
-            values.push('');
-        }
-
-        if (def.table === 'receita' && !columns.includes('quantidade')) {
-            columns.push('quantidade');
-            values.push('1');
-        }
-
-        if (def.table === 'notas') {
-            columns.push('id_usuario');
-            values.push(req.user.id);
-        }
-
-        if (!columns.length) {
+        if (erroValidacao) {
             return res.status(400).json({
-                message: 'Informe os dados necessários.'
+                message: erroValidacao
             });
         }
 
         if (def.owner === 'ciclo') {
-            const cycleId = body.cycle_id;
-
-            if (!cycleId) {
-                return res.status(400).json({
-                    message: 'Informe o ID do ciclo.'
-                });
-            }
-
-            const cycle = await pool.query(
-                'SELECT id_ciclo FROM ciclo WHERE id_ciclo = $1 AND id_usuario = $2',
-                [cycleId, req.user.id]
+            const pertence = await verificarCiclo(
+                body.cycle_id,
+                userId
             );
 
-            if (!cycle.rowCount) {
+            if (!pertence) {
                 return res.status(404).json({
                     message: 'Ciclo não encontrado.'
                 });
             }
         }
 
-        const placeholders = values.map((_, i) => `$${i + 1}`);
+        const columns = [];
+        const values = [];
+
+        for (const [front, database] of Object.entries(def.fields)) {
+            if (body[front] !== undefined) {
+                columns.push(database);
+
+                if (front === 'amount') {
+                    values.push(Number(body[front]));
+                } else if (front === 'cycle_id') {
+                    values.push(Number(body[front]));
+                } else {
+                    values.push(body[front]);
+                }
+            }
+        }
+
+        // CORREÇÃO PRINCIPAL:
+        // Todo ciclo precisa receber o ID do usuário autenticado.
+        if (def.table === 'ciclo' || def.table === 'notas') {
+            columns.push('id_usuario');
+            values.push(userId);
+        }
+
+        const placeholders = values.map(
+            (_, index) => `$${index + 1}`
+        );
 
         const query = `
             INSERT INTO ${def.table} (${columns.join(', ')})
             VALUES (${placeholders.join(', ')})
-            RETURNING *, ${def.id} AS id
+            RETURNING *
         `;
 
         const result = await pool.query(query, values);
 
-        return res.status(201).json(result.rows[0]);
+        return res.status(201).json(
+            formatarRegistro(def, result.rows[0])
+        );
 
     } catch (error) {
         console.error('Erro ao cadastrar:', error);
+
         return res.status(500).json({
             message: 'Erro ao cadastrar registro.'
         });
     }
 };
 
-// ATUALIZAR
+// ATUALIZAR REGISTRO
 exports.update = async (req, res) => {
     try {
         const def = getTable(req, res);
         if (!def) return;
 
+        const userId = getUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                message: 'Usuário não identificado. Faça login novamente.'
+            });
+        }
+
         const body = req.body || {};
+
+        const erroValidacao = validarCampos(body, def, true);
+
+        if (erroValidacao) {
+            return res.status(400).json({
+                message: erroValidacao
+            });
+        }
+
         const fields = Object.entries(def.fields).filter(
             ([front]) => body[front] !== undefined
         );
@@ -197,35 +333,57 @@ exports.update = async (req, res) => {
             });
         }
 
-        const values = fields.map(([front]) => body[front]);
+        // Confere se o ciclo informado pertence ao usuário.
+        if (def.owner === 'ciclo' && body.cycle_id !== undefined) {
+            const pertence = await verificarCiclo(
+                body.cycle_id,
+                userId
+            );
+
+            if (!pertence) {
+                return res.status(404).json({
+                    message: 'Ciclo não encontrado.'
+                });
+            }
+        }
+
+        const values = fields.map(([front]) => {
+            if (front === 'amount') return Number(body[front]);
+            if (front === 'cycle_id') return Number(body[front]);
+            return body[front];
+        });
+
         const set = fields.map(
-            ([, database], i) => `${database} = $${i + 1}`
+            ([, database], index) => `${database} = $${index + 1}`
         ).join(', ');
 
-        let query;
         const idPosition = values.length + 1;
 
-        if (def.owner === 'id_usuario') {
-            values.push(req.params.id, req.user.id);
+        values.push(req.params.id);
+        values.push(userId);
 
+        let query;
+
+        if (def.owner === 'id_usuario') {
             query = `
                 UPDATE ${def.table}
                 SET ${set}
                 WHERE ${def.id} = $${idPosition}
                 AND id_usuario = $${idPosition + 1}
-                RETURNING *, ${def.id} AS id
+                RETURNING *
             `;
         } else {
-            values.push(req.params.id, req.user.id);
-
             query = `
                 UPDATE ${def.table} t
                 SET ${set}
-                FROM ciclo c
                 WHERE t.${def.id} = $${idPosition}
-                AND c.id_ciclo = t.id_ciclo
-                AND c.id_usuario = $${idPosition + 1}
-                RETURNING t.*, t.${def.id} AS id
+                AND EXISTS (
+                    SELECT 1
+                    FROM ciclo c
+                    WHERE c.id_ciclo = t.id_ciclo
+                    AND c.id_usuario = $${idPosition + 1}
+                )
+                RETURNING t.*
             `;
         }
 
@@ -237,24 +395,39 @@ exports.update = async (req, res) => {
             });
         }
 
-        return res.json(result.rows[0]);
+        return res.json(
+            formatarRegistro(def, result.rows[0])
+        );
 
     } catch (error) {
         console.error('Erro ao atualizar:', error);
+
         return res.status(500).json({
             message: 'Erro ao atualizar registro.'
         });
     }
 };
 
-// EXCLUIR
+// EXCLUIR REGISTRO
 exports.remove = async (req, res) => {
     try {
         const def = getTable(req, res);
         if (!def) return;
 
+        const userId = getUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                message: 'Usuário não identificado. Faça login novamente.'
+            });
+        }
+
         let query;
-        const values = [req.params.id, req.user.id];
+
+        const values = [
+            req.params.id,
+            userId
+        ];
 
         if (def.owner === 'id_usuario') {
             query = `
@@ -266,10 +439,13 @@ exports.remove = async (req, res) => {
         } else {
             query = `
                 DELETE FROM ${def.table} t
-                USING ciclo c
                 WHERE t.${def.id} = $1
-                AND c.id_ciclo = t.id_ciclo
-                AND c.id_usuario = $2
+                AND EXISTS (
+                    SELECT 1
+                    FROM ciclo c
+                    WHERE c.id_ciclo = t.id_ciclo
+                    AND c.id_usuario = $2
+                )
                 RETURNING t.${def.id}
             `;
         }
@@ -288,6 +464,7 @@ exports.remove = async (req, res) => {
 
     } catch (error) {
         console.error('Erro ao excluir:', error);
+
         return res.status(500).json({
             message: 'Erro ao excluir registro.'
         });
@@ -297,7 +474,13 @@ exports.remove = async (req, res) => {
 // RELATÓRIOS
 exports.report = async (req, res) => {
     try {
-        const uid = req.user.id;
+        const userId = getUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                message: 'Usuário não identificado. Faça login novamente.'
+            });
+        }
 
         const [expenses, revenues, cycles] = await Promise.all([
             pool.query(`
@@ -305,20 +488,20 @@ exports.report = async (req, res) => {
                 FROM gastos g
                 INNER JOIN ciclo c ON c.id_ciclo = g.id_ciclo
                 WHERE c.id_usuario = $1
-            `, [uid]),
+            `, [userId]),
 
             pool.query(`
                 SELECT COALESCE(SUM(r.valor_receita), 0) AS total
                 FROM receita r
                 INNER JOIN ciclo c ON c.id_ciclo = r.id_ciclo
                 WHERE c.id_usuario = $1
-            `, [uid]),
+            `, [userId]),
 
             pool.query(`
                 SELECT COUNT(*) AS total
                 FROM ciclo
                 WHERE id_usuario = $1
-            `, [uid])
+            `, [userId])
         ]);
 
         const totalExpenses = Number(expenses.rows[0].total);
@@ -334,6 +517,7 @@ exports.report = async (req, res) => {
 
     } catch (error) {
         console.error('Erro nos relatórios:', error);
+
         return res.status(500).json({
             message: 'Erro ao gerar relatórios.'
         });
